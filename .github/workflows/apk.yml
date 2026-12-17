@@ -1,1 +1,318 @@
+name: APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+  pull_request:
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+  workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: 'Runner macOS (macos-latest su repo personale, oppure xcode-27 se runner dedicato)'
+        required: false
+        default: 'macos-latest'
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  XCODE_VERSION: "27.2"
+
+jobs:
+  ios-kept:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.kept.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: key
+        run: |
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+            scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
+            scripts/build-location.sh \
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
+          [ -n "$INPUTS" ]
+          echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+  ios:
+    needs: ios-kept
+    if: needs.ios-kept.outputs.hit != 'true'
+    runs-on: ${{ inputs.mac_runner || 'macos-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Ensure scripts executable
+        run: chmod +x scripts/*.sh tools/fwprep/with-apfs.sh gpu/env.sh
+      - name: Xcode
+        run: |
+          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" ]; then
+            DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          else
+            LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+            if [ -n "$LATEST_XCODE" ]; then
+              DEVELOPER_DIR="$LATEST_XCODE/Contents/Developer"
+            else
+              DEVELOPER_DIR="$(xcode-select -p)"
+            fi
+          fi
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
+
+      - uses: actions/cache@v6
+        id: bundle
+        with:
+          path: |
+            build/gpu/bundle/reims-graphics.bundle
+            build/gpu/bundle-watch/reims-graphics.bundle
+            build/gpu/bundle-mac/reims-graphics.bundle
+          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+        run: |
+          scripts/build-camera.sh
+          scripts/build-audio.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+          scripts/build-location.sh
+      - name: Metal bundles
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+
+      - name: Pack
+        run: |
+          mkdir -p build/ios
+          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-installer guest-dns \
+            guest-location \
+            gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
+            gpu/bundle-mac/reims-graphics.bundle
+          ls -l build/ios
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: build/ios/
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: [ios-kept, ios]
+    if: >-
+      !cancelled() && needs.ios-kept.result == 'success'
+      && (needs.ios.result == 'success' || needs.ios.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+      version: ${{ steps.apk.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Ensure scripts executable
+        run: chmod +x scripts/*.sh tools/fwprep/with-apfs.sh gpu/env.sh
+
+      - name: Toolchains
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
+          test -f "$JAR"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - uses: actions/cache/restore@v6
+        id: gpu-dist
+        with:
+          path: build/gpu/dist
+          key: gpu-dist-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - uses: actions/cache/restore@v6
+        id: gpu
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: gpu-linux-
+
+      - uses: actions/cache/restore@v6
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
+
+      - name: GPU sources
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" $IDX
+            fi
+          else
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          fi
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          name: ios
+          path: build/ios
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - name: Camera provider, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+        run: |
+          tar -xf build/ios/ios.tar -C build
+          tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+
+      - name: GPU library
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.gpu-dist.outputs.cache-hit != 'true' && steps.gpu.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: ${{ steps.gpu.outputs.cache-primary-key }}
+      - name: GPU host
+        run: scripts/build-gpu.sh host
+
+      - name: Turnip and libadrenotools (gpu-host --driver)
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          scripts/gpu-sources.sh libadrenotools mesa
+          sudo apt-get update -q
+          sudo apt-get install -y -q bison flex glslang-tools
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.driver.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/driver
+          key: ${{ steps.driver.outputs.cache-primary-key }}
+
+      - name: Signing key
+        id: key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          mkdir -p build
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
+          fi
+
+      - name: APK
+        id: apk
+        run: |
+          if ! git describe --tags --match 'v[0-9]*' >/dev/null 2>&1; then
+            export VERSION_NAME="0.10-s26ultra"
+            export VERSION_CODE="${GITHUB_RUN_NUMBER:-100}"
+          fi
+          scripts/build-apk.sh | tee build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
+          NAME=iDroid-s26ultra-${GITHUB_REF_NAME//\//-}
+          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-s26ultra-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: GPU driver selection
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/gpu-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
+          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error
+
+  release:
+    if: >-
+      !cancelled() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: iDroid-*
+          path: out
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG=$GITHUB_REF_NAME
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/*.apk --clobber
+          else
+            gh release create "$TAG" out/*.apk --title "iDroid S26 Ultra ${TAG#v}" --latest --generate-notes \
+              --verify-tag
+          fi
 
