@@ -35,14 +35,45 @@ jobs:
       hit: ${{ steps.kept.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@v7
+      - name: Prepare source tree
+        run: |
+          if [ ! -d guest ] || [ ! -d scripts ]; then
+            if [ -d iDroid-0.10/guest ] && [ -d iDroid-0.10/scripts ]; then
+              echo "Trovata sottocartella iDroid-0.10/: sposto i sorgenti nella root..."
+              cp -a iDroid-0.10/. .
+            else
+              ZIP=$(ls -1 iDroid*.zip *.zip 2>/dev/null | head -n 1 || true)
+              if [ -n "$ZIP" ]; then
+                echo "Estrazione automatica di $ZIP..."
+                rm -rf /tmp/idroid-src
+                mkdir -p /tmp/idroid-src
+                unzip -q -o "$ZIP" -d /tmp/idroid-src
+                if [ -d /tmp/idroid-src/iDroid-0.10/guest ]; then
+                  SRC=/tmp/idroid-src/iDroid-0.10
+                else
+                  SRC=/tmp/idroid-src
+                fi
+                for item in "$SRC"/*; do
+                  name=$(basename "$item")
+                  [ "$name" = ".github" ] && continue
+                  cp -a "$item" .
+                done
+              else
+                echo "::error::Sorgenti iDroid non trovati nella root del repository! Carica il file iDroid-0.10-s26ultra.zip direttamente nella root del repo."
+                ls -la
+                exit 1
+              fi
+            fi
+          fi
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+          HASH=$(find guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
-            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
-          [ -n "$INPUTS" ]
-          echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
+            -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)
+          [ -n "$HASH" ]
+          echo "key=ios-xcode-${XCODE_VERSION}-${HASH}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
@@ -57,8 +88,36 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Ensure scripts executable
-        run: chmod +x scripts/*.sh tools/fwprep/with-apfs.sh gpu/env.sh
+      - name: Prepare source tree
+        run: |
+          if [ ! -d guest ] || [ ! -d scripts ]; then
+            if [ -d iDroid-0.10/guest ] && [ -d iDroid-0.10/scripts ]; then
+              cp -a iDroid-0.10/. .
+            else
+              ZIP=$(ls -1 iDroid*.zip *.zip 2>/dev/null | head -n 1 || true)
+              if [ -n "$ZIP" ]; then
+                echo "Estrazione automatica di $ZIP..."
+                rm -rf /tmp/idroid-src
+                mkdir -p /tmp/idroid-src
+                unzip -q -o "$ZIP" -d /tmp/idroid-src
+                if [ -d /tmp/idroid-src/iDroid-0.10/guest ]; then
+                  SRC=/tmp/idroid-src/iDroid-0.10
+                else
+                  SRC=/tmp/idroid-src
+                fi
+                for item in "$SRC"/*; do
+                  name=$(basename "$item")
+                  [ "$name" = ".github" ] && continue
+                  cp -a "$item" .
+                done
+              else
+                echo "::error::Sorgenti iDroid non trovati!"
+                ls -la
+                exit 1
+              fi
+            fi
+          fi
+          chmod +x scripts/*.sh tools/fwprep/with-apfs.sh gpu/env.sh
       - name: Xcode
         run: |
           if [ -d "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" ]; then
@@ -72,7 +131,9 @@ jobs:
             fi
           fi
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
+          IOS_SDK=$(DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version)
+          MAC_SDK=$(DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk macosx --show-sdk-version)
+          echo "Using Xcode at $DEVELOPER_DIR (iOS SDK $IOS_SDK, macOS SDK $MAC_SDK)"
 
       - uses: actions/cache@v6
         id: bundle
@@ -126,8 +187,36 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Ensure scripts executable
-        run: chmod +x scripts/*.sh tools/fwprep/with-apfs.sh gpu/env.sh
+      - name: Prepare source tree
+        run: |
+          if [ ! -d guest ] || [ ! -d scripts ]; then
+            if [ -d iDroid-0.10/guest ] && [ -d iDroid-0.10/scripts ]; then
+              cp -a iDroid-0.10/. .
+            else
+              ZIP=$(ls -1 iDroid*.zip *.zip 2>/dev/null | head -n 1 || true)
+              if [ -n "$ZIP" ]; then
+                echo "Estrazione automatica di $ZIP..."
+                rm -rf /tmp/idroid-src
+                mkdir -p /tmp/idroid-src
+                unzip -q -o "$ZIP" -d /tmp/idroid-src
+                if [ -d /tmp/idroid-src/iDroid-0.10/guest ]; then
+                  SRC=/tmp/idroid-src/iDroid-0.10
+                else
+                  SRC=/tmp/idroid-src
+                fi
+                for item in "$SRC"/*; do
+                  name=$(basename "$item")
+                  [ "$name" = ".github" ] && continue
+                  cp -a "$item" .
+                done
+              else
+                echo "::error::Sorgenti iDroid non trovati!"
+                ls -la
+                exit 1
+              fi
+            fi
+          fi
+          chmod +x scripts/*.sh tools/fwprep/with-apfs.sh gpu/env.sh
 
       - name: Toolchains
         run: |
@@ -315,4 +404,3 @@ jobs:
             gh release create "$TAG" out/*.apk --title "iDroid S26 Ultra ${TAG#v}" --latest --generate-notes \
               --verify-tag
           fi
-
